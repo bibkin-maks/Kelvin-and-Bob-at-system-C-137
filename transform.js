@@ -16,7 +16,10 @@
   const PANELS = [
     {
       src: 'assets/scenes/muscle1.png',
-      box: [42, 808, 460, 120],         // dialogue box location in the artwork
+      // dialogue box location in the artwork - measured off the PNG, it's the
+      // same 481x129 plate intro panels 1, 3 and 4 use. The old [42, 808, 460,
+      // 120] sat ~30px up and left of it, so captions spilled over its edges.
+      box: [74, 837, 481, 129],
       pitch: 440, mood: 'solemn',
       beats: [
         { lines: ['MUM...'] },
@@ -27,7 +30,7 @@
     },
     {
       src: 'assets/scenes/muslce2.png',
-      box: [42, 808, 460, 120],
+      box: [72, 837, 481, 129],
       pitch: 360, mood: 'power',
       beats: [
         { lines: ['NO MORE RUNNING.'], fx: ['flash'] },
@@ -346,10 +349,15 @@
     }
   }
 
-  function renderUfo(ctx, cssW, cssH, t) {
+  function renderUfo(ctx, cssW, cssH, t, target) {
     // NOTE: do not clear the canvas here — draw the UFO over the existing
     // game frame so the player and world remain visible during the laser.
     // (paper background kept out so transform is rendered as an overlay)
+
+    // Where the beam lands. The game passes Kelvin's position on screen; a
+    // fixed spot only lines up with him at one window shape, and the laser
+    // visibly missing while he blows up anyway reads as a bug.
+    const aim = target || { x: cssW * 0.45, y: cssH * 0.75 };
 
     const k = state.ufoT / UFO_DUR;
     // UFO path: sweeps from top-right to mid-left
@@ -396,8 +404,8 @@
       if (k >= LASER_START && k < LASER_END + 0.15) {
         const beamK = Math.min(1, (k - LASER_START) / 0.08);
         const fadeK = k > LASER_END ? Math.max(0, 1 - (k - LASER_END) / 0.15) : 1;
-        const targetX = cssW * 0.45;
-        const targetY = cssH * 0.75;
+        const targetX = aim.x;
+        const targetY = aim.y;
 
         ctx.save();
         ctx.globalAlpha = beamK * fadeK;
@@ -463,8 +471,8 @@
       if (k >= LASER_START && k < LASER_END + 0.15) {
         const beamK = Math.min(1, (k - LASER_START) / 0.08);
         const fadeK = k > LASER_END ? Math.max(0, 1 - (k - LASER_END) / 0.15) : 1;
-        const targetX = cssW * 0.45;
-        const targetY = cssH * 0.75;
+        const targetX = aim.x;
+        const targetY = aim.y;
         ctx.save();
         ctx.globalAlpha = beamK * fadeK;
         const ux2 = ux; const uy2 = uy + uh * 0.4;
@@ -607,9 +615,10 @@
     ctx.fillText('SPACE  continue', cssW / 2, Math.min(below, cssH - 14));
   }
 
-  function render(ctx, cssW, cssH, t) {
+  /** target: optional {x, y} in CSS pixels for the laser to land on. */
+  function render(ctx, cssW, cssH, t, target) {
     if (state.phase === 'ufo') {
-      renderUfo(ctx, cssW, cssH, t);
+      renderUfo(ctx, cssW, cssH, t, target);
     } else if (state.phase === 'panels' || state.phase === 'done') {
       renderPanels(ctx, cssW, cssH, t);
     }

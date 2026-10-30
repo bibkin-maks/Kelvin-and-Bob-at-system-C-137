@@ -81,6 +81,15 @@ const sandbox = {
     set src(v) { this._src = v; queueMicrotask(() => this.onload && this.onload()); }
     get src() { return this._src; }
   },
+  // the best run is kept in localStorage; a Map stands in for it
+  localStorage: (() => {
+    const m = new Map();
+    return {
+      getItem: (k) => (m.has(k) ? m.get(k) : null),
+      setItem: (k, v) => { m.set(k, String(v)); },
+      clear: () => m.clear(),
+    };
+  })(),
 };
 sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
@@ -665,6 +674,125 @@ step(5);
 key('KeyF', false);
 check('jab connects and damages boss at close range', boss.hp < hpBeforeJab, `boss hp=${boss.hp}`);
 check('jab hit spawns ink splatters', peek('inkSplatters').length > 0, `splatters=${peek('inkSplatters').length}`);
+
+// The buffed form is drawn from its own sheet at its own size. Scaled like the
+// soldier it came out at two thirds of his height, so read back the scale it
+// is actually drawn at and hold its body to the hitbox, the same as his.
+const spy = makeCtx();
+let drawnScale = 0;
+spy.scale = (sx, sy) => { if (!drawnScale) drawnScale = Math.abs(sy); };
+player.squash = 0;
+peek('drawMuscularPlayer')(spy, 0, 0, 1);
+const muscleBody = peek('MUSCLE').bodyH * drawnScale;
+check('muscular body fills the hitbox like the soldier\'s',
+  Math.abs(muscleBody - PLAYER_H) < 2,
+  `${muscleBody.toFixed(0)}u drawn vs ${PLAYER_H}u hitbox`);
+
+// The laser lands inside a cutscene you can't dodge or skip, so it must never
+// be the hit that ends the run - even when he walks in on his last legs.
+peek('reset')();
+player.x = boss.x - 420;
+player.y = GROUND_Y - PLAYER_H;
+player.hp = 10;                               // less than the laser takes
+boss.hp = peek('BOSS_TRANSFORM_HP') + 1;
+peek('damageBoss')();                         // tips him into the transformation
+for (let i = 0; i < 2000 && peek('scene') === 'transform'; i++) step(1);
+check('the UFO laser cannot finish you',
+  player.hp >= 1 && !peek('lost') && player.muscular, `hp=${player.hp}`);
+
+/* ------------------------------------------------------- running out of HP */
+
+// HP has to mean something: stand under the claw long enough and the run ends.
+peek('reset')();
+player.x = boss.x - 160;
+player.y = GROUND_Y - PLAYER_H;
+for (let i = 0; i < 3000 && !peek('lost'); i++) step(1);
+check('running out of HP ends the run', peek('lost') === true,
+  `hp=${player.hp}, ${player.hitsTaken} hits`);
+
+const erasedAt = peek('elapsed');
+key('KeyD', true);
+key('KeyF', true);
+step(90);
+key('KeyD', false);
+key('KeyF', false);
+check('the clock stops once you are erased', peek('elapsed') === erasedAt);
+check("an erased soldier can't shoot", peek('bullets').length === 0);
+check("an erased soldier can't run", Math.abs(player.vx) < 1, `vx=${player.vx.toFixed(0)}`);
+check('the hater stands down once you are erased', boss.state === 'hang', boss.state);
+
+let endErr = null;
+try { peek('render')(5.0); } catch (e) { endErr = e; }
+check('the erased screen renders clean', !endErr, endErr && endErr.message);
+
+key('KeyR', true);
+key('KeyR', false);
+check('R starts a fresh run after being erased',
+  !peek('lost') && player.hp === peek('PLAYER_MAX_HP') && peek('elapsed') === 0);
+
+/* -------------------------------------------------------------------- pause */
+
+// Pause lives in the frame loop rather than in update(), so these drive the
+// real loop the browser runs.
+peek('reset')();
+player.x = 600;
+player.y = GROUND_Y - PLAYER_H;
+let now = 100000;
+const tick = (n) => { for (let i = 0; i < n; i++) { now += 1000 / 60; peek('frame')(now); } };
+tick(30);
+const pausedAt = peek('elapsed');
+key('KeyP', true);
+key('KeyP', false);
+check('P pauses a live run', peek('paused') === true);
+tick(120);
+check('nothing moves while paused', peek('elapsed') === pausedAt,
+  `clock ${pausedAt.toFixed(2)} -> ${peek('elapsed').toFixed(2)}`);
+key('KeyP', true);
+key('KeyP', false);
+tick(30);
+check('P again carries on', !peek('paused') && peek('elapsed') > pausedAt);
+
+for (const fn of listeners.blur || []) fn();
+check('losing focus pauses the run', peek('paused') === true);
+key('Escape', true);
+key('Escape', false);
+check('Esc carries on too', peek('paused') === false);
+
+vm.runInContext('won = true', context);
+key('KeyP', true);
+key('KeyP', false);
+check("the end screen can't be paused over", peek('paused') === false);
+
+/* ----------------------------------------------------------------- best run */
+
+// The fastest clear survives a reload; a slower one never replaces it.
+peek('localStorage').clear();
+vm.runInContext('best = null; elapsed = 80; recordBest()', context);
+check('a first clear is a new best', peek('newBest') === true && peek('best').time === 80);
+vm.runInContext('elapsed = 95; recordBest()', context);
+check('a slower clear keeps the old best',
+  peek('newBest') === false && peek('best').time === 80, `best ${peek('best').time}`);
+vm.runInContext('elapsed = 61.5; recordBest()', context);
+check('a faster clear replaces it', peek('newBest') === true && peek('best').time === 61.5);
+check('the best survives a reload', (peek('loadBest')() || {}).time === 61.5);
+
+let winErr = null;
+try { peek('render')(6.0); } catch (e) { winErr = e; }
+check('the win screen renders clean', !winErr, winErr && winErr.message);
+
+// Private windows can refuse storage outright; that loses the record, not the game.
+const realStore = sandbox.localStorage;
+sandbox.localStorage = {
+  getItem() { throw new Error('denied'); },
+  setItem() { throw new Error('denied'); },
+};
+let storeErr = null;
+try { vm.runInContext('best = null; elapsed = 50; recordBest()', context); } catch (e) { storeErr = e; }
+check('locked storage is shrugged off',
+  !storeErr && peek('loadBest')() === null && peek('best').time === 50,
+  storeErr && storeErr.message);
+sandbox.localStorage = realStore;
+peek('reset')();
 
 /* --------------------------------------------- level reachability review */
 

@@ -32,6 +32,10 @@ const PLAYER_H = 172;
 // Scale against collar-to-boots, so the body fills the hitbox and the grafted
 // head rides above it rather than the whole figure shrinking to fit.
 const SPRITE_SCALE = PLAYER_H / META.bodyH;
+// The muscle sheet was drawn at its own size (615px collar-to-boots against the
+// soldier's 902), so it gets its own scale. Borrowing the soldier's drew the
+// "jacked" form at two thirds of his height - he shrank when he transformed.
+const MUSCLE_SCALE = PLAYER_H / MUSCLE.bodyH;
 const RIFLE_Y = 638;     // barrel height above the boot line, in sprite pixels
 
 const SHOT_SPEED = 980;
@@ -81,6 +85,7 @@ const BOSS_HIT = { w: 300, h: 300, cy: TUBE_Y + 205 };   // where shots land
 const CLAW_ZONE = { near: 70, far: 230, y0: 400 };
 
 const INK = '46, 42, 38';
+const PENCIL = '"Segoe Print", "Bradley Hand", "Comic Sans MS", cursive';
 
 /* ---------------------------------------------------------------- sketching */
 
@@ -324,9 +329,12 @@ function updateBoss(dt, t) {
 
   if (boss.dying > 0) {
     boss.dying += dt;
-    if (boss.dying > 1.6) { boss.dead = true; won = true; }
+    if (boss.dying > 1.6) { boss.dead = true; won = true; recordBest(); }
     return;
   }
+
+  // once you're down he lets the swing go and goes back to hanging there
+  if (lost) { boss.state = 'hang'; boss.t = 0; return; }
 
   // He wakes exactly when you can hurt him, so there's no window where you get
   // to shoot a dormant target.
@@ -428,8 +436,11 @@ function damageBoss() {
         last = 0;
       },
       (dmg) => {
-        // UFO laser damage callback — make the player 'blow up'
+        // UFO laser damage callback — make the player 'blow up'. It can't
+        // finish him: dying inside a cutscene you can't dodge or skip is a
+        // cheap way to lose a run, and the panels after it are him getting up
         explodePlayer(dmg);
+        player.hp = Math.max(1, player.hp);
       },
     );
     return;
@@ -464,8 +475,39 @@ let playerFlash = 0;
 
 let collected = 0;
 let won = false;
+let lost = false;            // HP ran out; the run is over until R
+let lostT = 0;               // time since, for rubbing him off the page
+let paused = false;
 let elapsed = 0;
 const playerShards = [];
+
+/** Either end screen is up, so nothing should move, shoot or tick the clock. */
+const over = () => won || lost;
+
+/* --------------------------------------------------------------- best run */
+
+// The fastest clear is kept in the browser, so a second run has something to
+// beat. Storage can be missing or locked (private windows, some file:// setups);
+// then the run just isn't remembered.
+const BEST_KEY = 'paper-soldier.best';
+let best = loadBest();
+let newBest = false;
+
+function loadBest() {
+  try {
+    const b = JSON.parse(localStorage.getItem(BEST_KEY));
+    return b && typeof b.time === 'number' ? b : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function recordBest() {
+  newBest = !best || elapsed < best.time;
+  if (!newBest) return;
+  best = { time: elapsed, stars: collected, hits: player.hitsTaken };
+  try { localStorage.setItem(BEST_KEY, JSON.stringify(best)); } catch (e) { /* not kept */ }
+}
 
 /* ------------------------------------------------------------------- input */
 
@@ -480,6 +522,7 @@ const LEFT = ['ArrowLeft', 'KeyA'];
 const RIGHT = ['ArrowRight', 'KeyD'];
 const JUMP = ['Space', 'ArrowUp', 'KeyW', 'KeyZ'];
 const SHOOT = ['KeyF', 'KeyJ'];
+const PAUSE = ['KeyP', 'Escape'];
 
 addEventListener('keydown', (e) => {
   if ([...LEFT, ...RIGHT, ...JUMP, ...SHOOT].includes(e.code)) e.preventDefault();
@@ -487,8 +530,10 @@ addEventListener('keydown', (e) => {
   if (scene === 'intro') { Intro.key(e); return; }
   if (scene === 'crash') { Crash.skip(); return; }
   if (scene === 'transform') { Transform.key(e); return; }
-  if (JUMP.includes(e.code) && !keys.has(e.code)) player.buffer = BUFFER;
+  if (PAUSE.includes(e.code)) { if (!e.repeat) setPaused(!paused); return; }
   if (e.code === 'KeyR') reset();
+  if (paused) return;
+  if (JUMP.includes(e.code) && !keys.has(e.code)) player.buffer = BUFFER;
   keys.add(e.code);
 });
 addEventListener('keyup', (e) => keys.delete(e.code));
@@ -497,9 +542,18 @@ addEventListener('pointerdown', (e) => {
   else if (scene === 'crash') Crash.skip();
   else if (scene === 'transform') Transform.key(e);
 });
-addEventListener('blur', () => keys.clear());
+// Clicking away mid-fight used to leave him standing under the claw with every
+// key released, so losing focus pauses the run rather than just dropping input.
+addEventListener('blur', () => { keys.clear(); setPaused(true); });
 
 const held = (list) => list.some((c) => keys.has(c));
+
+/** Only a live run pauses: the cutscenes and both end screens already wait. */
+function setPaused(on) {
+  paused = on && scene === 'play' && !over();
+  // held keys would otherwise still be "down" on resume, with no keyup coming
+  if (paused) keys.clear();
+}
 
 function reset() {
   player.x = 120;
@@ -528,6 +582,10 @@ function reset() {
   if (scene !== 'intro' && scene !== 'crash') scene = 'play';
   collected = 0;
   won = false;
+  lost = false;
+  lostT = 0;
+  paused = false;
+  newBest = false;
   elapsed = 0;
 }
 
@@ -538,7 +596,7 @@ function overlaps(a, b) {
 }
 
 function update(dt, t = 0) {
-  if (!won) elapsed += dt;
+  if (!over()) elapsed += dt;
   player.hurt = Math.max(0, player.hurt - dt);
   player.cooldown = Math.max(0, player.cooldown - dt);
   player.kick += (0 - player.kick) * Math.min(1, dt * 14);
@@ -560,7 +618,7 @@ function update(dt, t = 0) {
   const dir = (held(RIGHT) ? 1 : 0) - (held(LEFT) ? 1 : 0);
   const accel = player.onGround ? GROUND_ACCEL : AIR_ACCEL;
 
-  if (dir !== 0 && !won) {
+  if (dir !== 0 && !over()) {
     player.vx += dir * accel * dt;
     player.vx = Math.max(-MOVE_SPEED, Math.min(MOVE_SPEED, player.vx));
     player.facing = dir;
@@ -572,7 +630,7 @@ function update(dt, t = 0) {
   player.coyote = player.onGround ? COYOTE : Math.max(0, player.coyote - dt);
   player.buffer = Math.max(0, player.buffer - dt);
 
-  if (player.buffer > 0 && player.coyote > 0 && !won) {
+  if (player.buffer > 0 && player.coyote > 0 && !over()) {
     player.vy = -JUMP_V;
     player.buffer = 0;
     player.coyote = 0;
@@ -586,7 +644,7 @@ function update(dt, t = 0) {
   // straps come on at the lip and off at the far side, so it can never be
   // carried into the platforming or the boss arena.
   const inCorridor = player.x + PLAYER_W > FLIGHT.x0 && player.x < FLIGHT.x1;
-  player.jetting = inCorridor && held(JUMP) && !won;
+  player.jetting = inCorridor && held(JUMP) && !over();
   if (player.jetting) {
     player.vy -= JET_THRUST * dt;
     player.vy = Math.max(player.vy, -JET_MAX);
@@ -650,7 +708,8 @@ function update(dt, t = 0) {
   // the corridor kills well above the page edge, so a miss reads as a fall
   // into the dark rather than a long silent drop
   const floorKill = inCorridor ? FLIGHT.deathY : DEATH_Y;
-  if (player.y > floorKill) {
+  // ...unless he's already out of HP, in which case he keeps falling
+  if (player.y > floorKill && !lost) {
     player.x = player.spawnX;
     player.y = player.spawnY - 30;
     player.vx = player.vy = 0;
@@ -670,7 +729,7 @@ function update(dt, t = 0) {
     }
   }
 
-  if (held(SHOOT) && player.cooldown === 0 && !won) {
+  if (held(SHOOT) && player.cooldown === 0 && !over()) {
     if (player.muscular) {
       // JAB ATTACK — melee punch, no bullets
       player.cooldown = JAB_COOLDOWN;
@@ -727,7 +786,7 @@ function update(dt, t = 0) {
 
   // the corridor only lives while you are in it, so its bullets cannot chase
   // you into the boss arena
-  Flight.update(dt, player, inCorridor && !won, () => { if (!player.hurt) hurtPlayer(); });
+  Flight.update(dt, player, inCorridor && !over(), () => { if (!player.hurt) hurtPlayer(); });
 
   for (let i = jetPuffs.length - 1; i >= 0; i--) {
     const q = jetPuffs[i];
@@ -748,6 +807,11 @@ function update(dt, t = 0) {
   player.jabAnim = Math.max(0, player.jabAnim - dt);
 
   updateBoss(dt, t);
+
+  // Out of HP ends the run. The last hit still knocks him back as usual and
+  // he is rubbed out on the way down, rather than freezing mid-air.
+  if (player.hp <= 0 && !over()) lost = true;
+  if (lost) lostT += dt;
 }
 
 /* ------------------------------------------------------------------ camera */
@@ -970,8 +1034,8 @@ function currentFrame() {
 /** Draw muscular Kelvin as a composite: body + head + legs */
 function drawMuscularPlayer(ctx, cx, feet, fade) {
   const sq = player.squash;
-  const scaleY = SPRITE_SCALE * (1 - sq);
-  const scaleX = SPRITE_SCALE * (1 + sq * 0.6);
+  const scaleY = MUSCLE_SCALE * (1 - sq);
+  const scaleX = MUSCLE_SCALE * (1 + sq * 0.6);
 
   ctx.save();
   ctx.translate(cx - player.facing * player.kick * 10, feet);
@@ -1053,6 +1117,10 @@ function drawPlayer(ctx) {
     feet = from.y + (to.y - from.y) * k - Math.sin(k * Math.PI) * 54;   // arc
   }
 
+  // out of HP: he and his shadow are rubbed off the page together
+  const erased = lost ? Math.max(0, 1 - lostT / 0.9) : 1;
+  if (erased <= 0) return;
+
   // contact shadow: a graphite smudge that softens as he climbs
   let groundBelow = null;
   for (const s of solids) {
@@ -1064,7 +1132,7 @@ function drawPlayer(ctx) {
     const drop = Math.max(0, groundBelow - feet);
     const f = 1 - drop / 320;
     ctx.save();
-    ctx.globalAlpha = 0.22 * f * f;
+    ctx.globalAlpha = 0.22 * f * f * erased;
     ctx.fillStyle = `rgb(${INK})`;
     ctx.beginPath();
     ctx.ellipse(cx, groundBelow + 3, 42 * (0.55 + f * 0.45), 8 * f + 3, 0, 0, Math.PI * 2);
@@ -1073,7 +1141,7 @@ function drawPlayer(ctx) {
   }
 
   // flicker while the hater's hit is still wearing off
-  const fade = player.hurt > 0 && Math.floor(player.hurt * 18) % 2 === 0 ? 0.35 : 1;
+  const fade = (player.hurt > 0 && Math.floor(player.hurt * 18) % 2 === 0 ? 0.35 : 1) * erased;
 
   // muscular Kelvin draws as a composite instead of the sprite sheet
   if (player.muscular) {
@@ -1148,17 +1216,16 @@ function drawHealthBar(ctx) {
 
 function drawHud() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const pencil = '"Segoe Print", "Bradley Hand", "Comic Sans MS", cursive';
 
   ctx.fillStyle = `rgba(${INK}, 0.85)`;
-  ctx.font = `600 22px ${pencil}`;
+  ctx.font = `600 22px ${PENCIL}`;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
   ctx.fillText(`stars  ${collected} / ${pickups.length}`, 26, 22);
 
-  ctx.font = `400 16px ${pencil}`;
+  ctx.font = `400 16px ${PENCIL}`;
   ctx.fillStyle = `rgba(${INK}, 0.5)`;
-  ctx.fillText(`${elapsed.toFixed(1)}s`, 26, 54);
+  ctx.fillText(`${elapsed.toFixed(1)}s${best ? `      best ${best.time.toFixed(1)}s` : ''}`, 26, 54);
 
   // health bar
   drawHealthBar(ctx);
@@ -1168,17 +1235,17 @@ function drawHud() {
   const inFlight = player.x + PLAYER_W > FLIGHT.x0 && player.x < FLIGHT.x1;
   ctx.fillText(
     inFlight
-      ? 'HOLD  SPACE  to fly      F to shoot      R to restart'
+      ? 'HOLD  SPACE  to fly      F to shoot      P to pause      R to restart'
       : player.muscular
-        ? 'A / D  or  ← →   to move      SPACE to jump      F to JAB      R to restart'
-        : 'A / D  or  ← →   to move      SPACE to jump      F to shoot      R to restart',
+        ? 'A / D  or  ← →   to move      SPACE to jump      F to JAB      P to pause      R to restart'
+        : 'A / D  or  ← →   to move      SPACE to jump      F to shoot      P to pause      R to restart',
     cssW / 2, cssH - 34,
   );
 
   // the hater's health, as tally marks struck through as he takes them
   if (!boss.dead && player.x > TUBE_X0 - 400) {
     ctx.textAlign = 'center';
-    ctx.font = `600 20px ${pencil}`;
+    ctx.font = `600 20px ${PENCIL}`;
     ctx.fillStyle = `rgba(${INK}, 0.7)`;
     ctx.fillText('the hater', cssW / 2, 22);
     // grouped in fives so a dozen marks still reads at a glance
@@ -1215,22 +1282,41 @@ function drawHud() {
   }
 
   if (won) {
-    ctx.fillStyle = 'rgba(247, 246, 242, 0.82)';
-    ctx.fillRect(0, 0, cssW, cssH);
-    ctx.fillStyle = `rgba(${INK}, 0.9)`;
-    ctx.font = `600 54px ${pencil}`;
-    ctx.textBaseline = 'middle';
-    ctx.fillText('mission complete', cssW / 2, cssH / 2 - 40);
-    ctx.font = `400 24px ${pencil}`;
-    ctx.fillText(
+    drawCard('mission complete', [
       `${collected} of ${pickups.length} stars  ·  ${elapsed.toFixed(1)}s  ·  `
-      + `${player.hitsTaken === 0 ? 'untouched' : `${player.hitsTaken} hits taken`}`,
-      cssW / 2, cssH / 2 + 18,
-    );
-    ctx.font = `400 18px ${pencil}`;
-    ctx.fillStyle = `rgba(${INK}, 0.55)`;
-    ctx.fillText('press R to run it again', cssW / 2, cssH / 2 + 62);
+      + `${player.hitsTaken === 0 ? 'untouched'
+        : `${player.hitsTaken} ${player.hitsTaken === 1 ? 'hit' : 'hits'} taken`}`,
+      newBest ? 'a new best' : `best  ${best.time.toFixed(1)}s`,
+    ], 'press R to run it again');
+  } else if (lost) {
+    // held back a beat, so you see him go before the card covers it
+    const reachedHater = player.x > TUBE_X0 - 400;
+    drawCard('erased', [
+      `${collected} of ${pickups.length} stars  ·  ${elapsed.toFixed(1)}s`
+      + (reachedHater ? `  ·  the hater on ${boss.hp} of ${BOSS_HP}` : ''),
+    ], 'press R to try again', Math.min(1, Math.max(0, (lostT - 0.5) / 0.5)));
+  } else if (paused) {
+    drawCard('paused', [], 'P to carry on      R to restart');
   }
+}
+
+/** A card pencilled over the washed-out page: the pause and both end screens. */
+function drawCard(title, lines, hint, alpha = 1) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = 'rgba(247, 246, 242, 0.82)';
+  ctx.fillRect(0, 0, cssW, cssH);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = `rgba(${INK}, 0.9)`;
+  ctx.font = `600 54px ${PENCIL}`;
+  ctx.fillText(title, cssW / 2, cssH / 2 - 40);
+  ctx.font = `400 24px ${PENCIL}`;
+  lines.forEach((line, i) => ctx.fillText(line, cssW / 2, cssH / 2 + 18 + i * 36));
+  ctx.font = `400 18px ${PENCIL}`;
+  ctx.fillStyle = `rgba(${INK}, 0.55)`;
+  ctx.fillText(hint, cssW / 2, cssH / 2 + 62 + (lines.length - 1) * 36);
+  ctx.restore();
 }
 
 function render(t) {
@@ -1325,16 +1411,21 @@ function frame(now) {
     const scale = cssH / VIEW_H;
     ctx.setTransform(dpr * scale, 0, 0, dpr * scale, -cam.x * dpr * scale, -cam.y * dpr * scale);
     render(t); // draws the full game frame
-    // now render the transform overlay (panels / UFO) at CSS pixel scale
+    // now render the transform overlay (panels / UFO) at CSS pixel scale,
+    // with the laser aimed at his chest wherever the camera has him
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    Transform.render(ctx, cssW, cssH, t);
+    Transform.render(ctx, cssW, cssH, t, {
+      x: (player.x + PLAYER_W / 2 - cam.x) * scale,
+      y: (player.y + PLAYER_H * 0.4 - cam.y) * scale,
+    });
   } else {
     const scale = cssH / VIEW_H;
     if (scene === 'crash') {
       // the world is drawn, but nothing is simulated until Kelvin is out
       Crash.update(dt, GROUND_Y);
       updateCamera(dt, cssW / scale);
-    } else {
+    } else if (!paused) {
+      // paused still renders, so the card sits over a live frame of the page
       update(dt, t);
       updateCamera(dt, cssW / scale);
       Crash.idle(dt, GROUND_Y);
